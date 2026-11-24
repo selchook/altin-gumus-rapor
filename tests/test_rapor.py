@@ -1,0 +1,651 @@
+"""Testler: python -m unittest discover -s tests -v
+
+Ağ erişimi gerektirmez; tests/fixtures altındaki gerçek API cevapları kullanılır.
+"""
+import json
+import os
+import smtplib
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from rapor import OUNCE_GRAMS, history, mailer, render  # noqa: E402
+from rapor import __main__ as app  # noqa: E402
+from rapor import signals as sg  # noqa: E402
+from rapor.providers import (FetchError, Sources, fetch_backfill,  # noqa: E402
+                             fetch_snapshot)
+
+import logging  # noqa: E402
+logging.disable(logging.CRITICAL)
+
+FX = os.path.join(os.path.dirname(__file__), "fixtures")
+TR = timezone(timedelta(hours=3))
+
+
+def fixture(name):
+    with open(os.path.join(FX, name), encoding="utf-8") as f:
+        return json.load(f)
+
+
+ROUTES = {
+    "gold-api.com/price/XAU": "gold_api_xau.json",
+    "gold-api.com/price/XAG": "gold_api_xag.json",
+    "truncgil.com": "truncgil_v4.json",
+    "open.er-api.com": "er_api.json",
+    "GC%3DF": "yahoo_gc.json",
+    "SI%3DF": "yahoo_si.json",
+    "USDTRY%3DX": "yahoo_usdtry.json",
+    "EURTRY%3DX": "yahoo_eurtry.json",
+}
+
+
+def fake_get_json(fail=()):
+    """URL'ye göre fixture döndürür; `fail` içindeki parçaları içeren URL'ler hata verir."""
+    calls = []
+
+    def get(url, **_):
+        calls.append(url)
+        for part in fail:
+            if part in url:
+                raise FetchError(f"sahte hata: {url}")
+        for part, name in ROUTES.items():
+            if part in url:
+                return fixture(name)
+        raise FetchError(f"route yok: {url}")
+    get.calls = calls
+    return get
+
+
+XAU = fixture("gold_api_xau.json")["price"]
+XAG = fixture("gold_api_xag.json")["price"]
+
+
+# ------------------------------------------------------------------ biçim
+
+class TestFormat(unittest.TestCase):
+    def test_num(self):
+        self.assertEqual(render.num(1234567.891), "1.234.567,89")
+        self.assertEqual(render.num(0.5, 4), "0,5000")
+        self.assertEqual(render.num(None), "—")
+
+    def test_pct(self):
+        self.assertEqual(render.pct(1.234), "▲ %1,23")
+        self.assertEqual(render.pct(-0.5), "▼ %0,50")
+        self.assertEqual(render.pct(0.001), "%0,00")
+        self.assertEqual(render.pct(None), "—")
+
+    def test_money(self):
+        self.assertEqual(render.money(3564.35, "$"), "$3.564,35")
+        self.assertEqual(render.money(5800, "₺", 0), "5.800 ₺")
+        self.assertEqual(render.money(104.2, "€"), "104,20 €")
+
+    def test_date(self):
+        self.assertEqual(render.tr_date(datetime(2026, 11, 24)), "24 Kasım 2026, Salı")
+
+
+# -------------------------------------------------------------- kaynaklar
+
+class TestProviders(unittest.TestCase):
+    def test_primary_sources(self):
+        snap = fetch_snapshot(Sources(fake_get_json(fail=["yahoo"])))
+        self.assertAlmostEqual(snap.values["xau_usd"], XAU)
+        self.assertAlmostEqual(snap.values["xag_usd"], XAG)
+        self.assertEqual(snap.sources["xau_usd"], "gold-api.com")
+        self.assertEqual(snap.sources["usd_try"], "Truncgil")
+        self.assertTrue(40 < snap.values["usd_try"] < 60)
+        self.assertTrue(snap.values["eur_try"] > snap.values["usd_try"])
+
+    def test_yahoo_used_for_fx_when_available(self):
+        snap = fetch_snapshot(Sources(fake_get_json()))
+        self.assertEqual(snap.sources["usd_try"], "Yahoo Finance")
+
+    def test_full_fallback_chain(self):
+        # gold-api ve Yahoo çökük: metaller Truncgil'den, kur Truncgil'den
+        snap = fetch_snapshot(Sources(fake_get_json(fail=["gold-api", "yahoo"])))
+        self.assertEqual(snap.sources["xau_usd"], "Truncgil")
+        self.assertAlmostEqual(snap.values["xau_usd"], XAU, delta=XAU * 0.01)
+        # Truncgil de çökük: kur open.er-api'den
+        snap = fetch_snapshot(Sources(fake_get_json(fail=["yahoo", "truncgil"])))
+        self.assertEqual(snap.sources["usd_try"], "open.er-api.com")
+        self.assertEqual(snap.market, [])
+
+    def test_everything_down(self):
+        snap = fetch_snapshot(Sources(fake_get_json(fail=["http"])))
+        self.assertIsNone(snap.values["xau_usd"])
+        self.assertTrue(snap.errors)
+
+    def test_sanity_rejects_garbage(self):
+        def get(url, **_):
+            if "gold-api" in url:
+                return {"price": 0.0}
+            return fake_get_json()(url)
+        snap = fetch_snapshot(Sources(get))
+        self.assertNotEqual(snap.sources["xau_usd"], "gold-api.com")
+
+    def test_market_prices(self):
+        snap = fetch_snapshot(Sources(fake_get_json()))
+        names = [r["name"] for r in snap.market]
+        self.assertIn("Çeyrek Altın", names)
+        self.assertIn("Gram Gümüş", names)
+        ceyrek = next(r for r in snap.market if r["code"] == "CEYREKALTIN")
+        self.assertLess(ceyrek["buy"], ceyrek["sell"])
+
+    def test_market_hidden_when_inconsistent(self):
+        def get(url, **_):
+            if "gold-api.com/price/XAU" in url:
+                return {"price": XAU * 1.5}  # kuyumcu fiyatı ile tutarsız
+            return fake_get_json()(url)
+        snap = fetch_snapshot(Sources(get))
+        self.assertEqual(snap.market, [])
+
+    def test_backfill_without_eur(self):
+        src = Sources(fake_get_json(fail=["EURTRY"]))
+        rows = fetch_backfill(src, {"xau_usd": XAU, "xag_usd": XAG}, until=date(2026, 11, 25))
+        self.assertTrue(rows and all(r["eur_try"] is None for r in rows))
+
+    def test_backfill_basis_adjusted(self):
+        src = Sources(fake_get_json())
+        today = {"xau_usd": XAU, "xag_usd": XAG, "usd_try": 50.6}
+        rows = fetch_backfill(src, today, until=date(2026, 11, 25))
+        self.assertGreater(len(rows), 450)  # ~2 yıl
+        # son geçmiş gün, bugünkü spot fiyata ayarlanmış olmalı
+        self.assertAlmostEqual(rows[-1]["xau_usd"], XAU, delta=0.01)
+        self.assertTrue(all(r["eur_try"] for r in rows))
+        self.assertEqual(rows, sorted(rows, key=lambda r: r["date"]))
+
+
+# ---------------------------------------------------------------- geçmiş
+
+def row(d, xau=3500.0, xag=40.0, usd=50.0, eur=55.0):
+    return {"date": d, "xau_usd": xau, "xag_usd": xag, "usd_try": usd,
+            "eur_try": eur, "source": "t"}
+
+
+class TestHistory(unittest.TestCase):
+    def test_roundtrip_and_upsert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "x", "h.csv")
+            rows = history.upsert([], row("2026-11-23"))
+            rows = history.upsert(rows, row("2026-11-24", eur=None))
+            rows = history.upsert(rows, row("2026-11-24", xau=3600, eur=None))  # aynı gün
+            history.save(p, rows)
+            back = history.load(p)
+            self.assertEqual(len(back), 2)
+            self.assertEqual(back[1]["xau_usd"], 3600)
+            self.assertIsNone(back[1]["eur_try"])
+
+    def test_merge_backfill_keeps_own_rows(self):
+        own = [row("2026-11-20", xau=1)]
+        bf = [row("2026-11-19", xau=2), row("2026-11-20", xau=3)]
+        out = history.merge_backfill(own, bf)
+        self.assertEqual([r["xau_usd"] for r in out], [2, 1])
+
+    def test_changes(self):
+        t = date(2026, 11, 24)
+        rows = [row("2025-12-31", xau=2000), row("2026-10-24", xau=3000),
+                row("2026-11-17", xau=3400), row("2026-11-23", xau=3500),
+                row("2026-11-24", xau=3570)]
+        m = history.compute(rows, t)
+        c = m["xau_usd"]["changes"]
+        self.assertAlmostEqual(c["1g"], 2.0)
+        self.assertAlmostEqual(c["1h"], (3570 / 3400 - 1) * 100)
+        self.assertAlmostEqual(c["1a"], 19.0)
+        self.assertAlmostEqual(c["ytd"], 78.5)
+        self.assertIsNone(c["1y"])  # 1 yıllık veri yok
+        g = m["gram_gold_try"]["value"]
+        self.assertAlmostEqual(g, 3570 * 50 / OUNCE_GRAMS)
+        self.assertEqual(m["xau_usd"]["low30"], 3400)
+
+    def test_first_day(self):
+        m = history.compute([row("2026-11-24")], date(2026, 11, 24))
+        self.assertIsNone(m["xau_usd"]["changes"]["1g"])
+        self.assertAlmostEqual(m["gold_silver_ratio"]["value"], 87.5)
+
+    def test_missing_values(self):
+        m = history.compute([row("2026-11-24", xag=None, eur=None)], date(2026, 11, 24))
+        self.assertIsNone(m["gram_silver_try"]["value"])
+        self.assertIsNone(m["gram_gold_eur"]["value"])
+        self.assertIsNotNone(m["gram_gold_try"]["value"])
+
+
+# ------------------------------------------------------- uçtan uca rapor
+
+class TestEndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(os.environ, {
+            "SMTP_USER": "gonderen@example.com", "SMTP_PASSWORD": "abcd efgh ijkl mnop",
+            "MAIL_TO": "a@example.com; b@example.com",
+            "HISTORY_PATH": os.path.join(self.tmp.name, "data", "history.csv"),
+            "HOLD_GOLD_GRAMS": "10,5", "HOLD_SILVER_GRAMS": "100",
+        }, clear=False)
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def build(self, now, fail=()):
+        cfg = app.Config()
+        out = os.path.join(self.tmp.name, "out")
+        return cfg, app.build_report(cfg, Sources(fake_get_json(fail)), now, out, save=True)
+
+    def test_config_parsing(self):
+        cfg = app.Config()
+        self.assertEqual(cfg.mail_to, ["a@example.com", "b@example.com"])
+        self.assertEqual(cfg.smtp_password, "abcdefghijklmnop")
+        self.assertEqual(cfg.holdings["gram_gold_try"], 10.5)
+        self.assertEqual(cfg.smtp_port, 465)
+        self.assertEqual(cfg.missing(), [])
+
+    def test_full_report(self):
+        now = datetime(2026, 11, 24, 9, 23, tzinfo=TR)
+        cfg, (subject, text, html, png, cid, pdf_bytes) = self.build(now)
+        self.assertIn("Gram altın", subject)
+        self.assertIn("24.11.2026", subject)
+        for s in ("Fiyatlar ve değişim", "Kuyumcu", "Çeyrek Altın", "Portföyüm",
+                  "Altın / Gümüş Rasyosu", f"cid:{cid}", "yatırım danışmanlığı kapsamında değildir",
+                  "Al-Sat Sinyalleri", "Strateji önerisi", "Sinyal karnesi", "Seviyeler"):
+            self.assertTrue(s in html, s)
+        self.assertTrue(png and png.startswith(b"\x89PNG"))
+        # geçmiş yüklendi: değişimler dolu olmalı
+        rows = history.load(cfg.history_path)
+        self.assertGreater(len(rows), 200)
+        m = history.compute(rows, now.date())
+        for key in ("gram_gold_try", "gram_silver_try", "gram_gold_eur", "eur_try"):
+            for k in ("1g", "1h", "1a", "ytd", "1y"):
+                self.assertIsNotNone(m[key]["changes"][k], (key, k))
+        self.assertNotIn("Hafta sonu", html)
+        self.assertTrue(os.path.exists(os.path.join(self.tmp.name, "out", "rapor.html")))
+
+        msg = mailer.build_message(subject=subject, sender=cfg.mail_from,
+                                   recipients=cfg.mail_to, text=text, html=html,
+                                   chart_png=png, chart_cid=cid)
+        types = [p.get_content_type() for p in msg.walk()]
+        self.assertEqual(types, ["multipart/alternative", "text/plain",
+                                 "multipart/related", "text/html", "image/png"])
+        img = [p for p in msg.walk() if p.get_content_type() == "image/png"][0]
+        self.assertEqual(img["Content-ID"], f"<{cid}>")
+        self.assertEqual(msg["To"], "a@example.com, b@example.com")
+
+    def test_second_day_uses_own_history(self):
+        d1 = datetime(2026, 11, 24, 9, 0, tzinfo=TR)
+        self.build(d1)
+        # ertesi gün altın %2,5 yükselsin -> uyarı beklenir
+        def get(url, **_):
+            if "gold-api.com/price/XAU" in url:
+                return {"price": XAU * 1.025}
+            return fake_get_json(["yahoo"])(url)
+        cfg = app.Config()
+        subject, text, html, *_ = app.build_report(
+            cfg, Sources(get), d1 + timedelta(days=1), os.path.join(self.tmp.name, "o"), True)
+        self.assertTrue(subject.startswith("⚠️"))
+        self.assertIn("sert hareket", html)
+        self.assertIn("▲ %2,5", subject)
+
+    def test_backfill_not_repeated_when_history_full(self):
+        now = datetime(2026, 11, 24, 9, 0, tzinfo=TR)
+        self.build(now)
+        get = fake_get_json()
+        app.build_report(app.Config(), Sources(get), now + timedelta(days=1),
+                         os.path.join(self.tmp.name, "o"), True)
+        self.assertFalse([u for u in get.calls if "range=2y" in u])
+
+    def test_signals_log(self):
+        now = datetime(2026, 11, 24, 9, 0, tzinfo=TR)
+        cfg, _ = self.build(now)
+        self.build(now)  # aynı gün ikinci çalıştırma tekrar yazmamalı
+        import csv
+        with open(cfg.signals_path, encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 12)  # 4 seri x 3 vade
+        self.assertEqual({r["horizon"] for r in rows}, {"g", "h", "a"})
+
+    def test_signal_failure_does_not_block_report(self):
+        with mock.patch.object(app.signals, "analyze", side_effect=ValueError("bozuk")):
+            _, (subject, text, html, *_r) = self.build(datetime(2026, 11, 24, 9, 0, tzinfo=TR))
+        self.assertIn("sinyalleri bugün hesaplanamadı", html)
+        self.assertIn("Gram altın", subject)
+
+    def test_signals_log_weekend_not_duplicated(self):
+        fri = datetime(2026, 11, 27, 9, 0, tzinfo=TR)
+        cfg, _ = self.build(fri)
+        self.build(fri + timedelta(days=1))
+        self.build(fri + timedelta(days=2))
+        import csv
+        with open(cfg.signals_path, encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 12)
+        self.assertEqual({r["date"] for r in rows}, {"2026-11-27"})
+
+    def test_signal_log_failure_is_silent(self):
+        with mock.patch.object(app.history, "save_signals", side_effect=OSError("disk")):
+            _, (subject, text, html, *_r) = self.build(datetime(2026, 11, 24, 9, 0, tzinfo=TR))
+        self.assertNotIn("hesaplanamadı", html)
+        self.assertIn("Al-Sat Sinyalleri", html)
+
+    def test_gap_triggers_backfill(self):
+        now = datetime(2026, 11, 24, 9, 0, tzinfo=TR)
+        self.build(now)
+        get = fake_get_json()
+        later = now + timedelta(days=20)  # 20 gün çalışmadı
+        app.build_report(app.Config(), Sources(get), later, os.path.join(self.tmp.name, "o"), True)
+        self.assertTrue([u for u in get.calls if "range=5y" in u])
+
+    def test_seed_history_is_valid(self):
+        seed = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "data", "history.csv")
+        rows = history.load(seed)
+        self.assertGreater(len(rows), 1000)
+        for r in rows:
+            for k in ("xau_usd", "xag_usd", "usd_try"):
+                lo, hi = __import__("rapor.providers", fromlist=["SANITY"]).SANITY[k]
+                self.assertTrue(lo <= r[k] <= hi, (r["date"], k, r[k]))
+
+    def test_pdf_report(self):
+        now = datetime(2026, 11, 24, 9, 23, tzinfo=TR)
+        cfg, (subject, text, html, png, cid, pdf_bytes) = self.build(now)
+        self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+        self.assertGreater(len(pdf_bytes), 20_000)
+        import re
+        pages = len(re.findall(rb"/Type\s*/Page[^s]", pdf_bytes))
+        self.assertGreaterEqual(pages, 2)
+        self.assertTrue(os.path.exists(os.path.join(self.tmp.name, "out",
+                                                    "altin-gumus-rapor-2026-11-24.pdf")))
+        msg = mailer.build_message(subject=subject, sender="u@example.com", recipients=["a@b.c"],
+                                   text=text, html=html, chart_png=png, chart_cid=cid,
+                                   attachments=[("rapor.pdf", pdf_bytes, "application/pdf")])
+        parts = {p.get_content_type(): p for p in msg.walk()}
+        self.assertEqual(msg.get_content_type(), "multipart/mixed")
+        self.assertIn("text/html", parts)
+        self.assertIn("image/png", parts)
+        self.assertEqual(parts["application/pdf"].get_filename(), "rapor.pdf")
+        self.assertEqual(parts["application/pdf"].get_content(), pdf_bytes)
+
+    def test_pdf_without_signals_or_history(self):
+        _, res = self.build(datetime(2026, 11, 24, 9, 0, tzinfo=TR), fail=["yahoo"])
+        self.assertTrue(res[5].startswith(b"%PDF"))
+
+    def test_pdf_failure_does_not_block_report(self):
+        with mock.patch.object(app.pdf, "render_pdf", side_effect=RuntimeError("font yok")):
+            _, res = self.build(datetime(2026, 11, 24, 9, 0, tzinfo=TR))
+        self.assertIsNone(res[5])
+        self.assertIn("Gram altın", res[0])
+
+    def test_weekend_note(self):
+        sat = datetime(2026, 11, 28, 9, 0, tzinfo=TR)
+        _, (subject, text, html, *_rest) = self.build(sat)
+        self.assertIn("Hafta sonu", html)
+
+    def test_no_history_source(self):
+        # Yahoo tamamen kapalı: geçmiş yüklenemez ama rapor yine çıkar
+        _, (subject, text, html, png, cid, pdf_bytes) = self.build(
+            datetime(2026, 11, 24, 9, 0, tzinfo=TR), fail=["yahoo"])
+        self.assertIn("Geçmiş fiyat verisi henüz yüklenemedi", html)
+        self.assertIsNone(png)  # tek günlük veriyle grafik çizilmez
+        self.assertNotIn("cid:", html)
+
+    def test_total_failure_raises(self):
+        with self.assertRaises(RuntimeError):
+            self.build(datetime(2026, 11, 24, 9, 0, tzinfo=TR), fail=["http"])
+
+
+# ---------------------------------------------------------------- sinyaller
+
+def real_rows():
+    return fetch_backfill(Sources(fake_get_json()), {"xau_usd": XAU, "xag_usd": XAG},
+                          until=date(2026, 11, 25))
+
+
+class TestIndicators(unittest.TestCase):
+    def test_sma_ema(self):
+        self.assertEqual(sg.sma([1, 2, 3, 4], 2), [None, 1.5, 2.5, 3.5])
+        e = sg.ema([1, 2, 3, 4, 5], 3)
+        self.assertEqual(e[:2], [None, None])
+        self.assertAlmostEqual(e[2], 2.0)
+        self.assertAlmostEqual(e[3], 3.0)
+
+    def test_rsi_extremes(self):
+        self.assertEqual(sg.rsi(list(range(1, 40)))[-1], 100.0)
+        self.assertAlmostEqual(sg.rsi(list(range(40, 1, -1)))[-1], 0.0)
+        zig = [10 + (i % 2) for i in range(60)]
+        self.assertAlmostEqual(sg.rsi(zig)[-1], 50.0, delta=5)
+
+    def test_macd_constant_is_zero(self):
+        line, sig, hist = sg.macd([5.0] * 60)
+        self.assertAlmostEqual(line[-1], 0)
+        self.assertAlmostEqual(hist[-1], 0)
+
+    def test_labels(self):
+        cases = {60: "GÜÇLÜ AL", 30: "ORTA AL", 12: "ZAYIF AL", 0: "NÖTR",
+                 -12: "ZAYIF SAT", -30: "ORTA SAT", -70: "GÜÇLÜ SAT"}
+        for score, lab in cases.items():
+            self.assertEqual(sg.label_for(score)[0], lab)
+
+
+class TestSignals(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        rows = real_rows()
+        cls.closes = [history.metric(r, "xau_usd") for r in rows]
+        cls.an = sg.Analyzer(cls.closes)
+
+    def test_no_lookahead(self):
+        """Geçmiş bir günün sinyali, sonraki veriler eklense de değişmemeli."""
+        for i in (300, 700, len(self.closes) - 30):
+            cut = sg.Analyzer(self.closes[:i + 1])
+            for hz in sg.HORIZONS:
+                a, b = self.an.signal(i, hz), cut.signal(i, hz)
+                self.assertAlmostEqual(a.score, b.score, places=6, msg=(i, hz))
+
+    def test_insufficient_history(self):
+        short = sg.Analyzer(self.closes[:60])
+        self.assertIsNotNone(short.signal(59, "g"))
+        self.assertIsNone(short.signal(59, "a"))  # SMA200 için veri yok
+
+    def test_scores_in_range_and_plans_consistent(self):
+        for i in range(250, len(self.closes), 37):
+            for hz in sg.HORIZONS:
+                s = self.an.signal(i, hz)
+                self.assertTrue(-100 <= s.score <= 100)
+                pl = self.an.plan(i, s)
+                p = pl["price"]
+                self.assertLess(pl["support"], p)
+                self.assertGreater(pl["resistance"], p)
+                self.assertLess(pl["stop"], p)
+                self.assertGreater(pl["target"], p)
+                cap = {"g": 0.04, "h": 0.08, "a": 0.12}[hz]
+                self.assertGreaterEqual(pl["stop"], p * (1 - 1.5 * cap) - 1e-9)
+
+    def test_stop_always_below_support_and_target_bounded(self):
+        """İnceleme bulgusu: zarar-kes destek seviyesinin üstünde kalmamalı; hedef aşırı uzak olmamalı."""
+        rows = real_rows()
+        for key in ("gram_gold_try", "gram_silver_try", "xag_usd"):
+            closes = [history.metric(r, key) for r in rows]
+            an = sg.Analyzer(closes)
+            for i in range(210, len(closes)):
+                for hz in sg.HORIZONS:
+                    s = an.signal(i, hz)
+                    if not s:
+                        continue
+                    pl = an.plan(i, s)
+                    p = pl["price"]
+                    cap = {"g": 0.04, "h": 0.08, "a": 0.12}[hz]
+                    self.assertLess(pl["stop"], pl["support"], (key, i, hz))
+                    self.assertLessEqual(pl["target"], p * (1 + 2 * cap) + 1e-6, (key, i, hz))
+
+    def test_flat_prices_are_neutral(self):
+        an = sg.Analyzer([100.0] * 300)
+        for hz in sg.HORIZONS:
+            s = an.signal(299, hz)
+            self.assertEqual(s.label, "NÖTR", (hz, s.score, [f.text for f in s.factors]))
+            self.assertFalse(any("düşüyor" in f.text for f in s.factors))
+        self.assertEqual(sg.rsi([5.0] * 30)[-1], 50.0)
+
+    def test_weekly_rsi_continuous(self):
+        an = self.an
+        # 30 ve 70 sınırlarında sıçrama olmamalı: skor fonksiyonunu doğrudan sına
+        import types
+        def score_for(wr):
+            fake = types.SimpleNamespace(**{k: getattr(an, k) for k in vars(an)})
+            fake.weekly_rsi = lambda i: wr
+            fake.roc_z = an.roc_z
+            fake.vol = an.vol
+            f = sg.Analyzer.factors(fake, 700, "h")
+            return next(x.score for x in f if x.name == "Haftalık RSI")
+        for edge in (30, 70):
+            self.assertAlmostEqual(score_for(edge - 0.01), score_for(edge + 0.01), places=2)
+
+    def test_backtest_trend(self):
+        up = [100 * (1.002 ** i) * (1 + 0.01 * ((i % 7) - 3) / 3) for i in range(600)]
+        bt = sg.Analyzer(up).backtest("h")
+        self.assertGreater(bt["buy"]["hit"], 90)
+        self.assertGreater(bt["base_up"], 90)
+
+    def test_backtest_real_data(self):
+        bt = self.an.backtest("g")
+        self.assertGreater(bt["n"], 1000)
+        self.assertTrue(0 <= bt["buy"]["hit"] <= 100)
+
+    def test_analyze(self):
+        a = sg.analyze(real_rows(), history.metric)
+        for key, *_ in sg.SERIES:
+            e = a["series"][key]
+            self.assertEqual(set(e["signals"]), {"g", "h", "a"})
+        self.assertIsNotNone(a["ratio"])
+        self.assertIsNotNone(a["fx"])
+
+    def test_weekend_no_repeated_changes(self):
+        rows = real_rows()
+        last = rows[-1]["date"]
+        a1 = sg.analyze(rows, history.metric, today="2099-01-03")  # son veri günü değil
+        self.assertEqual(a1["changes"], [])
+        a2 = sg.analyze(rows, history.metric, today=last)
+        self.assertIsInstance(a2["changes"], list)
+
+    def test_backtest_effective_n(self):
+        bt = self.an.backtest("a")
+        for side in ("buy", "sell"):
+            st = bt[side]
+            if st:
+                self.assertLessEqual(st["eff_n"], st["n"])
+                self.assertLessEqual(st["eff_n"], len(self.closes) / 60 + 1)
+                self.assertGreaterEqual(st["runs"], 1)
+        self.assertGreater(bt["start"], 0)  # değerlendirme ilk günden başlamaz (ısınma)
+
+    def test_caution_only_without_edge(self):
+        from rapor import render_signals as rs
+        sig = sg.Signal("h", -40, "ORTA SAT", "Orta Sat", "sell2")
+        base = {"unit": "₺", "signals": {"h": sig}}
+        good = {**base, "rel": {"h": {"hit": 41, "base": 25, "edge": 16, "n": 100, "runs": 9, "eff_n": 7}}}
+        bad = {**base, "rel": {"h": {"hit": 24, "base": 34, "edge": -10, "n": 100, "runs": 9, "eff_n": 7}}}
+        self.assertIsNone(rs._caution(good, "h"))
+        self.assertIn("kur artışı", rs._caution(bad, "h"))
+        self.assertIn("hiç oluşmadı", rs.confidence({"none": True}))
+
+    def test_analyze_short_history(self):
+        a = sg.analyze(real_rows()[-80:], history.metric)
+        e = a["series"]["gram_gold_try"]
+        self.assertIsNotNone(e["signals"]["g"])
+        self.assertIsNone(e["signals"]["a"])
+        from rapor import render_signals as rs
+        self.assertIn("Yetersiz veri", rs.html_panel(a))
+        rs.html_strategy(a), rs.html_scorecard(a), rs.text_sections(a)  # hata vermemeli
+
+    def test_analyze_too_short(self):
+        a = sg.analyze(real_rows()[-10:], history.metric)
+        self.assertIsNone(a["series"]["gram_gold_try"])
+        from rapor import render_signals as rs
+        rs.html_panel(a), rs.html_strategy(a), rs.text_sections(a)
+
+
+# ------------------------------------------------------------------- main
+
+class TestMain(unittest.TestCase):
+    def test_missing_config(self):
+        with mock.patch.dict(os.environ, {"SMTP_USER": "", "SMTP_PASSWORD": "", "MAIL_TO": ""}):
+            self.assertEqual(app.main([]), 2)
+
+    def test_error_mail_on_failure(self):
+        env = {"SMTP_USER": "u@example.com", "SMTP_PASSWORD": "x", "MAIL_TO": "a@example.com"}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {**env, "HISTORY_PATH": f"{tmp}/h.csv"}), \
+                mock.patch.object(app, "Sources", lambda: Sources(fake_get_json(["http"]))), \
+                mock.patch.object(app.Config, "send") as send:
+            self.assertEqual(app.main(["--out", f"{tmp}/out"]), 1)
+            self.assertEqual(send.call_count, 1)
+            self.assertIn("oluşturulamadı", send.call_args[0][0]["Subject"])
+
+    def test_pdf_attached_and_optional(self):
+        env = {"SMTP_USER": "u@example.com", "SMTP_PASSWORD": "x", "MAIL_TO": "a@example.com"}
+        for flag, expected in (("", True), ("false", False)):
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {**env, "HISTORY_PATH": f"{tmp}/h.csv",
+                                                 "ATTACH_PDF": flag}), \
+                    mock.patch.object(app, "Sources", lambda: Sources(fake_get_json())), \
+                    mock.patch.object(app.Config, "send") as send:
+                self.assertEqual(app.main(["--out", f"{tmp}/out"]), 0)
+                msg = send.call_args[0][0]
+                pdfs = [p for p in msg.walk() if p.get_content_type() == "application/pdf"]
+                self.assertEqual(bool(pdfs), expected, flag)
+                if pdfs:
+                    self.assertTrue(pdfs[0].get_filename().startswith("altin-gumus-rapor-"))
+
+    def test_success_sends_once(self):
+        env = {"SMTP_USER": "u@example.com", "SMTP_PASSWORD": "x", "MAIL_TO": "a@example.com"}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {**env, "HISTORY_PATH": f"{tmp}/h.csv"}), \
+                mock.patch.object(app, "Sources", lambda: Sources(fake_get_json())), \
+                mock.patch.object(app.Config, "send") as send:
+            self.assertEqual(app.main(["--out", f"{tmp}/out"]), 0)
+            self.assertEqual(send.call_count, 1)
+            self.assertTrue(os.path.exists(f"{tmp}/h.csv"))
+
+    def test_skip_weekends(self):
+        env = {"SMTP_USER": "u", "SMTP_PASSWORD": "x", "MAIL_TO": "a@b.c", "SKIP_WEEKENDS": "true"}
+        sat = datetime(2026, 11, 28, 9, 0, tzinfo=TR)
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(app, "istanbul_now", lambda: sat), \
+                mock.patch.object(app.Config, "send") as send:
+            self.assertEqual(app.main([]), 0)
+            send.assert_not_called()
+
+
+class TestMailer(unittest.TestCase):
+    def msg(self):
+        return mailer.build_message(subject="s", sender="u@example.com",
+                                    recipients=["a@example.com"], text="t")
+
+    def test_ssl_port(self):
+        with mock.patch("smtplib.SMTP_SSL") as ssl_cls:
+            mailer.send(self.msg(), host="h", port=465, user="u", password="p")
+            s = ssl_cls.return_value.__enter__.return_value
+            s.login.assert_called_once_with("u", "p")
+            s.send_message.assert_called_once()
+
+    def test_starttls_port(self):
+        with mock.patch("smtplib.SMTP") as cls:
+            mailer.send(self.msg(), host="h", port=587, user="u", password="p")
+            cls.return_value.__enter__.return_value.starttls.assert_called_once()
+
+    def test_auth_error_not_retried(self):
+        with mock.patch("smtplib.SMTP_SSL") as cls, mock.patch("time.sleep"):
+            cls.return_value.__enter__.return_value.login.side_effect = \
+                smtplib.SMTPAuthenticationError(535, b"bad")
+            with self.assertRaises(smtplib.SMTPAuthenticationError):
+                mailer.send(self.msg(), host="h", port=465, user="u", password="p")
+            self.assertEqual(cls.call_count, 1)
+
+    def test_transient_error_retried(self):
+        with mock.patch("smtplib.SMTP_SSL") as cls, mock.patch("time.sleep"):
+            cls.side_effect = [OSError("ağ"), mock.MagicMock()]
+            mailer.send(self.msg(), host="h", port=465, user="u", password="p")
+            self.assertEqual(cls.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
