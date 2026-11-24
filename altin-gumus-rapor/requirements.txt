@@ -1,4 +1,0 @@
-# Grafik için (opsiyonel – kurulamazsa rapor grafiksiz gönderilir)
-matplotlib==3.11.2
-# PDF raporu için
-reportlab==5.0.1
