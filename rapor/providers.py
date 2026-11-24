@@ -87,6 +87,20 @@ def http_get_json(url: str, *, retries: int = 3, timeout: float = 20.0) -> dict:
     raise FetchError(f"{url}: {last}")
 
 
+def http_get_text(url: str, *, retries: int = 2, timeout: float = 20.0) -> str:
+    last: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except Exception as e:
+            last = e
+            if attempt < retries:
+                time.sleep(2 * attempt)
+    raise FetchError(f"{url}: {last}")
+
+
 def _check(key: str, value) -> float:
     try:
         v = float(value)
@@ -103,8 +117,10 @@ def _check(key: str, value) -> float:
 class Sources:
     """Tüm ağ erişimi bu sınıftan geçer (testlerde sahte sürümü kullanılır)."""
 
-    def __init__(self, get_json=http_get_json):
+    def __init__(self, get_json=http_get_json, get_text=None):
         self.get_json = get_json
+        # metin indirici çağrı anında çözülür (testlerde modül düzeyinde değiştirilebilir)
+        self.get_text = get_text or (lambda url, **kw: http_get_text(url, **kw))
         self._truncgil: dict | None = None
         self._truncgil_err: Exception | None = None
 
@@ -251,14 +267,25 @@ def fetch_market(src: Sources, snap: Snapshot):
 
 # ---------------------------------------------------------- geçmiş (ilk kurulum)
 
+def bar_date(ts: int) -> date:
+    """Yahoo günlük çubuğunun işlem tarihi.
+
+    Yahoo günlük çubukları borsanın yerel gece yarısında zaman damgalar (ör. New York
+    için yazın 04:00, kışın 05:00 UTC; Londra için yazın önceki gün 23:00 UTC).
+    `meta.gmtoffset` yalnızca *şu anki* farkı verdiğinden yaz saatinde tarihleri bir gün
+    kaydırır. UTC-12..+12 arasındaki her yerel gece yarısına 12 saat eklemek, kış/yaz
+    saatinden bağımsız olarak doğru takvim gününü verir.
+    """
+    return datetime.fromtimestamp(ts + 12 * 3600, tz=timezone.utc).date()
+
+
 def _yahoo_daily(src: Sources, key: str) -> dict:
     r = src.yahoo_chart(YAHOO_SYMBOLS[key], rng="5y")
-    off = int(r["meta"].get("gmtoffset") or 0)
     out = {}
     for ts, close in zip(r["timestamp"], r["indicators"]["quote"][0]["close"]):
         if close is None:
             continue
-        d = datetime.fromtimestamp(ts + off, tz=timezone.utc).date()
+        d = bar_date(ts)
         out[d] = float(close)
     return out
 

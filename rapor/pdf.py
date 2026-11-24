@@ -14,6 +14,10 @@ from xml.sax.saxutils import escape
 from . import render as R
 from . import render_signals as RS
 from .history import METRICS
+from . import render_pivots as RP
+from .pivots import INSTRUMENTS as PV_INSTRUMENTS
+from .pivots import LEVELS as PV_LEVELS
+from .pivots import PERIODS as PV_PERIODS
 from .signals import HORIZONS, SERIES
 
 log = logging.getLogger(__name__)
@@ -58,7 +62,8 @@ def _colored(txt, val) -> str:
 
 
 def render_pdf(*, m: dict, now: datetime, snap, notes: list[str], alert_lines: list[str],
-               holdings: list[dict], analysis: dict | None, chart_png: bytes | None) -> bytes:
+               holdings: list[dict], analysis: dict | None, chart_png: bytes | None,
+               pivots: dict | None = None) -> bytes:
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_RIGHT
     from reportlab.lib.pagesizes import A4
@@ -238,6 +243,62 @@ def render_pdf(*, m: dict, now: datetime, snap, notes: list[str], alert_lines: l
             gen.append(f"<b>Kur etkisi:</b> {_e(an['fx']['text'])}")
         if gen:
             story += [P("Dağılım ve genel değerlendirme", "h2"), box(gen, "#FAFAF9", LINE)]
+
+    # --- pivot destek / direnç
+    if pivots:
+        def pivot_table(key, name, unit, width):
+            r = pivots["table"].get(key)
+            if not r or not any(r["periods"].values()):
+                return None
+            price = f" – fiyat {RP.fmt(r['price'], unit)}" if r["price"] else ""
+            head = [P(f"<b>{_e(name)}</b><font color='{MUTED}' size='7.5'>{_e(price)}</font>", "cell")]
+            data = [["Seviye"] + [P(f"<b>{pn}</b><br/><font size='6.5'>"
+                                    f"{_e(RP.basis_label(pk, r['periods'][pk]))}</font>", "cellr")
+                                  for pk, pn in PV_PERIODS]]
+            extra = []
+            for ri, lv in enumerate(PV_LEVELS, start=1):
+                col = RP.level_color(lv)
+                row = [P(f'<font color="{col}"><b>{lv}</b></font>', "cell")]
+                for ci, (pk, _) in enumerate(PV_PERIODS, start=1):
+                    per = r["periods"][pk]
+                    if not per:
+                        row.append(P(f'<font color="{MUTED}">—</font>', "cellr"))
+                        continue
+                    b1, b2 = ("<b>", "</b>") if lv == "P" else ("", "")
+                    row.append(P(f'<font color="{col}">{b1}{_e(RP.fmt(per["levels"][lv], unit))}{b2}</font>',
+                                 "cellr"))
+                    pos = per["position"] or {}
+                    if lv in (pos.get("support"), pos.get("resistance")):
+                        extra.append(("BACKGROUND", (ci, ri), (ci, ri), C(RP.HL_BG)))
+                data.append(row)
+            data.append([P(f'<font color="{MUTED}" size="6.5">Konum</font>', "cell")] + [
+                P(f'<font color="{MUTED}" size="6.5">'
+                  f'{_e(r["periods"][pk]["position"]["text"] if r["periods"][pk] and r["periods"][pk]["position"] else "—")}'
+                  f'</font>', "cellr") for pk, _ in PV_PERIODS])
+            t = grid_table(data, [width * 0.19] + [width * 0.27] * 3, extra=extra)
+            return [head, t]
+
+        cw = (W - 6 * mm) / 2
+        cells = [pivot_table(k, n, u, cw) for k, n, u, _, _ in PV_INSTRUMENTS]
+        if any(cells):
+            grid = []
+            for i in range(0, 4, 2):
+                pair = [c or [P("", "cell")] for c in cells[i:i + 2]]
+                grid.append(pair)
+            gt = Table(grid, colWidths=[cw, cw], hAlign="LEFT", spaceBefore=2)
+            gt.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                                    ("RIGHTPADDING", (0, 0), (0, -1), 6 * mm),
+                                    ("BOTTOMPADDING", (0, 0), (-1, -1), 8)]))
+            note = RP.source_note(pivots)
+            story.append(KeepTogether([
+                P("Pivot destek / direnç seviyeleri", "h2"),
+                P("Klasik pivot; önceki günün, haftanın ve ayın en yüksek, en düşük ve kapanış "
+                  "fiyatlarından hesaplanır. R = direnç, S = destek, P = pivot. Sarı hücreler "
+                  "fiyatın arasında bulunduğu en yakın destek ve direnci gösterir. Gram TL "
+                  "seviyeleri ons × USD/TL kapanışı ÷ 31,1035 ile türetilir."
+                  + (f" {_e(note)}." if note else ""), "small"),
+                Spacer(1, 3), gt]))
 
     # --- fiyat tablosu
     data = [["Varlık", "Fiyat", *[t for _, t in R.CHANGE_COLS]]]

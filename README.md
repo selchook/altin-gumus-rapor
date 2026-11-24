@@ -11,6 +11,7 @@ Her sabah **09:17 (Türkiye saati)** e-posta kutunuza altın ve gümüş için *
 | **Al-sat sinyalleri** | Altın ve gümüş için, hem gram TL hem ons $ bazında, 3 vadede: Güçlü Al · Orta Al · Zayıf Al · Nötr · Zayıf Sat · Orta Sat · Güçlü Sat (skor -100 … +100) |
 | **Strateji önerisi** | Her vade için ne yapılabileceği (kademeli alım, bekle, azalt…), alım bölgesi, zarar-kes, hedef / yeniden alım bölgesi, sinyalin 3 ana gerekçesi ve geçmiş isabet oranı |
 | **Sinyal değişikliği** | Bir sinyal kademesi değiştiğinde konu satırında 🔔 ve raporda bildirim |
+| **Pivot destek / direnç** | Ons $ ve gram TL için (altın ve gümüş) günlük, haftalık ve aylık klasik pivot seviyeleri (R3…S3) tablo hâlinde; fiyatın bulunduğu aralık işaretli |
 | **Dağılım önerisi** | Altın/gümüş rasyosuna göre hangisinin görece ucuz olduğu, kur etkisi, oynaklık durumu |
 | **Sinyal karnesi** | Aynı kuralların son 5 yılda uygulanmasıyla elde edilen isabet oranları, rastgele ile karşılaştırmalı |
 | **Özet kartlar** | Gram altın ₺, gram gümüş ₺, ons altın $, ons gümüş $ ve günlük değişim |
@@ -61,14 +62,33 @@ Seviyeler (destek, direnç, zarar-kes, hedef) hareketli ortalamalar, Bollinger b
 son dönem dip/tepeler ve fiyatın oynaklığından hesaplanır; zarar-kes mesafesi vadeye göre
 sınırlandırılır (günlük ≈%6, haftalık ≈%12, aylık ≈%18'i geçmez).
 
+### Pivot destek / direnç seviyeleri
+
+Klasik (floor) pivot formülü kullanılır. Y = önceki dönemin en yükseği, D = en düşüğü, K = kapanışı:
+
+| Seviye | Formül |
+|---|---|
+| P (pivot) | (Y + D + K) / 3 |
+| R1 / S1 | 2P − D / 2P − Y |
+| R2 / S2 | P + (Y − D) / P − (Y − D) |
+| R3 / S3 | Y + 2(P − D) / D − 2(Y − P) |
+
+- **Günlük** pivot bir önceki işlem gününden, **haftalık** bir önceki haftadan (Pzt–Cum),
+  **aylık** bir önceki takvim ayından hesaplanır. Sütun başlığında hangi dönemin
+  kullanıldığı yazar (ör. "23.11", "16–20.11", "Ekim").
+- Yüksek/düşük fiyatlar sırasıyla Yahoo Finance ve stooq.com'dan alınır ve
+  `data/ohlc.csv` dosyasına kaydedilir. İkisi de yanıt vermezse kayıtlı veriler kullanılır.
+  Bir dönemin verisi eksik ya da eskiyse o sütun yanlış seviye göstermek yerine "—" olur.
+- Gram TL seviyeleri ons fiyatı × o günün USD/TL kapanışı ÷ 31,1035 ile türetilir.
+
 ### ⚠️ Sinyallere ne kadar güvenmeli? (Lütfen okuyun)
 
 Sistem her gün aynı kuralları **son 5 yıla** uygulayıp sonucu "Sinyal karnesi" olarak
 e-postaya ekler. Kurulum sırasındaki (Kasım 2026) test sonuçları özetle:
 
 - Sinyallerin çoğu **rastgele tahmine yakın** sonuç verdi (fark genelde birkaç puan).
-- En anlamlı sonuç **altın (ons $) haftalık** sinyallerinde: AL sinyallerinde %66 isabet
-  (rastgele %61), SAT sinyallerinde %49 (rastgele %39).
+- En anlamlı sonuç **altın (ons $) haftalık** sinyallerinde: AL sinyallerinde %64 isabet
+  (rastgele %58), SAT sinyallerinde %51 (rastgele %42).
 - **Gümüşte belirgin bir üstünlük yok.**
 - **TL bazında SAT sinyalleri çoğunlukla tutmadı**, çünkü kur artışı gram fiyatları sürekli
   yukarı itti. Rapor bu durumda "satmak yerine yeni alımı ertelemek" uyarısı ekler.
@@ -225,6 +245,8 @@ rapor/providers.py                   Veri kaynakları ve yedekleme zinciri
 rapor/history.py                     Fiyat geçmişi ve değişim hesapları
 rapor/signals.py                     Teknik göstergeler, al-sat sinyalleri, strateji, geriye dönük test
 rapor/render_signals.py              Sinyal panosu, strateji kartları, sinyal karnesi
+rapor/pivots.py                      Pivot destek/direnç hesapları ve yüksek/düşük fiyat verisi
+rapor/render_pivots.py               Pivot tabloları
 rapor/render.py                      E-posta görünümü (HTML + düz metin)
 rapor/chart.py                       Grafik
 rapor/pdf.py                         PDF raporu (A4)
@@ -232,6 +254,7 @@ rapor/mailer.py                      SMTP gönderimi
 rapor/__main__.py                    Ana akış ve ayarlar
 data/history.csv                     Günlük fiyat geçmişi (otomatik oluşur)
 data/signals.csv                     Günlük sinyal kaydı (otomatik oluşur)
+data/ohlc.csv                        Günlük açılış/yüksek/düşük/kapanış verisi (pivotlar için)
 tests/                               Otomatik testler
 ```
 

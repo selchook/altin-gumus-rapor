@@ -60,6 +60,27 @@ def fake_get_json(fail=()):
     return get
 
 
+STOOQ = {"s=xauusd": "stooq_xauusd.csv", "s=xagusd": "stooq_xagusd.csv",
+         "s=usdtry": "stooq_usdtry.csv"}
+
+
+def fake_get_text(fail=()):
+    def get(url, **_):
+        for part in fail:
+            if part in url:
+                raise FetchError(f"sahte hata: {url}")
+        for part, name in STOOQ.items():
+            if part in url:
+                with open(os.path.join(FX, name), encoding="utf-8") as f:
+                    return f.read()
+        raise FetchError(f"route yok: {url}")
+    return get
+
+
+# Testler hiçbir zaman gerçek ağa çıkmasın: varsayılan metin indiricisi sahte
+import rapor.providers as _prov  # noqa: E402
+_prov.http_get_text = fake_get_text()
+
 XAU = fixture("gold_api_xau.json")["price"]
 XAG = fixture("gold_api_xag.json")["price"]
 
@@ -249,7 +270,8 @@ class TestEndToEnd(unittest.TestCase):
         self.assertIn("24.11.2026", subject)
         for s in ("Fiyatlar ve değişim", "Kuyumcu", "Çeyrek Altın", "Portföyüm",
                   "Altın / Gümüş Rasyosu", f"cid:{cid}", "yatırım danışmanlığı kapsamında değildir",
-                  "Al-Sat Sinyalleri", "Strateji önerisi", "Sinyal karnesi", "Seviyeler"):
+                  "Al-Sat Sinyalleri", "Strateji önerisi", "Sinyal karnesi", "Seviyeler",
+                  "Pivot destek / direnç", "Ons Gümüş"):
             self.assertTrue(s in html, s)
         self.assertTrue(png and png.startswith(b"\x89PNG"))
         # geçmiş yüklendi: değişimler dolu olmalı
@@ -294,6 +316,20 @@ class TestEndToEnd(unittest.TestCase):
         app.build_report(app.Config(), Sources(get), now + timedelta(days=1),
                          os.path.join(self.tmp.name, "o"), True)
         self.assertFalse([u for u in get.calls if "range=2y" in u])
+
+    def test_pivots_in_report(self):
+        now = datetime(2026, 11, 24, 9, 23, tzinfo=TR)
+        cfg, (subject, text, html, png, cid, pdf_bytes) = self.build(now)
+        self.assertIn("📐 Pivot destek / direnç", html)
+        self.assertIn("PİVOT DESTEK", text)
+        self.assertTrue(os.path.exists(cfg.ohlc_path))
+        self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+
+    def test_pivot_failure_does_not_block_report(self):
+        with mock.patch.object(app.pivots, "build", side_effect=RuntimeError("bozuk")):
+            _, res = self.build(datetime(2026, 11, 24, 9, 0, tzinfo=TR))
+        self.assertNotIn("Pivot destek", res[2])
+        self.assertTrue(res[5].startswith(b"%PDF"))
 
     def test_signals_log(self):
         now = datetime(2026, 11, 24, 9, 0, tzinfo=TR)
@@ -561,6 +597,137 @@ class TestSignals(unittest.TestCase):
         self.assertIsNone(a["series"]["gram_gold_try"])
         from rapor import render_signals as rs
         rs.html_panel(a), rs.html_strategy(a), rs.text_sections(a)
+
+
+# ------------------------------------------------------------------- pivot
+
+from rapor import pivots as pvt  # noqa: E402
+from rapor import render_pivots as rpv  # noqa: E402
+
+SEED_OHLC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "data", "ohlc.csv")
+PRICES = {"xau_usd": XAU, "gram_gold_try": XAU * 50.62 / OUNCE_GRAMS,
+          "xag_usd": XAG, "gram_silver_try": XAG * 50.62 / OUNCE_GRAMS}
+
+
+class TestPivots(unittest.TestCase):
+    def test_classic_formula(self):
+        lv = pvt.classic(110, 90, 100)
+        self.assertEqual({k: round(v, 6) for k, v in lv.items()},
+                         {"P": 100, "R1": 110, "S1": 90, "R2": 120, "S2": 80, "R3": 130, "S3": 70})
+
+    def test_period_bounds(self):
+        pw, pm = pvt._period_bounds(date(2026, 11, 24))         # Salı
+        self.assertEqual(pw, (date(2026, 11, 16), date(2026, 11, 20)))
+        self.assertEqual(pm, (date(2026, 10, 1), date(2026, 10, 31)))
+        pw, _ = pvt._period_bounds(date(2026, 11, 28))          # Cumartesi: biten hafta
+        self.assertEqual(pw, (date(2026, 11, 23), date(2026, 11, 27)))
+        pw, pm = pvt._period_bounds(date(2027, 1, 4))           # Pazartesi, yıl dönümü
+        self.assertEqual(pw, (date(2026, 12, 28), date(2027, 1, 1)))
+        self.assertEqual(pm, (date(2026, 12, 1), date(2026, 12, 31)))
+
+    def test_bar_date_dst(self):
+        from rapor.providers import bar_date
+        self.assertEqual(bar_date(1793073600), date(2026, 10, 27))  # New York yaz saati
+        self.assertEqual(bar_date(1795496400), date(2026, 11, 24))  # New York kış saati
+        self.assertEqual(bar_date(1795478400), date(2026, 11, 24))  # Londra / UTC
+
+    def test_seed_and_compute(self):
+        bars = pvt.load(SEED_OHLC)
+        self.assertGreater(len(bars), 600)
+        self.assertTrue(all(date.fromisoformat(b["date"]).weekday() < 6 for b in bars))
+        t = pvt.compute(bars, date(2026, 11, 24), PRICES)
+        for key, *_ in pvt.INSTRUMENTS:
+            r = t[key]
+            for pk, _n in pvt.PERIODS:
+                per = r["periods"][pk]
+                self.assertIsNotNone(per, (key, pk))
+                lv = per["levels"]
+                vals = [lv[x] for x in pvt.LEVELS]
+                self.assertEqual(vals, sorted(vals, reverse=True), (key, pk))
+                pos = per["position"]
+                if pos["resistance"]:
+                    self.assertGreater(lv[pos["resistance"]], r["price"])
+                if pos["support"]:
+                    self.assertLessEqual(lv[pos["support"]], r["price"])
+        m = t["xau_usd"]["periods"]
+        self.assertEqual((m["g"]["basis"]["from"], m["g"]["basis"]["to"]), ("2026-11-23", "2026-11-23"))
+        self.assertEqual((m["h"]["basis"]["from"], m["h"]["basis"]["to"]), ("2026-11-16", "2026-11-20"))
+        self.assertEqual((m["a"]["basis"]["from"], m["a"]["basis"]["to"]), ("2026-10-01", "2026-10-30"))
+        # gram = ons x kur / 31,1035
+        g, o = t["gram_gold_try"]["periods"]["g"]["basis"], m["g"]["basis"]
+        # 23.11 için USD/TL çubuğu Yahoo verisinde yok: bir önceki günün kuru kullanılır
+        usd = [b for b in bars if b["sym"] == "usd" and b["date"] <= "2026-11-23"][-1]["close"]
+        self.assertAlmostEqual(g["close"], o["close"] * usd / OUNCE_GRAMS, places=6)
+
+    def test_stale_cache_hides_daily(self):
+        bars = [b for b in pvt.load(SEED_OHLC) if b["date"] <= "2026-11-19"]
+        t = pvt.compute(bars, date(2026, 11, 24), PRICES)
+        self.assertIsNone(t["xau_usd"]["periods"]["g"])        # 19.11 verisi dünün değil
+        self.assertIsNone(t["xau_usd"]["periods"]["h"])        # Cuma kapanışı yok
+        t3 = pvt.compute(bars, date(2026, 11, 24), PRICES, fresh={"xau", "xag", "usd"})
+        self.assertIsNotNone(t3["xau_usd"]["periods"]["h"])    # taze veride tatil kabul
+        t2 = pvt.compute(bars, date(2026, 11, 21), PRICES)     # Cumartesi
+        self.assertIsNone(t2["xau_usd"]["periods"]["g"])       # Cuma (20.11) eksik
+
+    def test_merge_and_roundtrip(self):
+        old = [{"date": "2026-11-20", "sym": "xau", "open": 1, "high": 2, "low": 0.5, "close": 1.5, "source": "a"}]
+        new = [{"date": "2026-11-20", "sym": "xau", "open": 1, "high": 3, "low": 0.5, "close": 2, "source": "b"},
+               {"date": "2026-11-24", "sym": "xau", "open": 1, "high": 3, "low": 0.5, "close": 2, "source": "b"},
+               {"date": "2020-01-01", "sym": "xau", "open": 1, "high": 3, "low": 0.5, "close": 2, "source": "b"}]
+        out = pvt.merge(old, new, date(2026, 11, 24))
+        self.assertEqual([(b["date"], b["high"]) for b in out], [("2026-11-20", 3)])
+        with tempfile.TemporaryDirectory() as tmp:
+            pvt.save(f"{tmp}/o.csv", out)
+            self.assertEqual(pvt.load(f"{tmp}/o.csv")[0]["close"], 2.0)
+
+    def test_yahoo_bars_basis_adjusted(self):
+        src = Sources(fake_get_json())
+        bars = pvt.yahoo_bars(src, "xau", XAU)
+        last_meta = fixture("yahoo_gc.json")["chart"]["result"][0]["meta"]["regularMarketPrice"]
+        raw_last = fixture("yahoo_gc.json")["chart"]["result"][0]["indicators"]["quote"][0]["close"][-1]
+        self.assertAlmostEqual(bars[-1]["close"], raw_last * XAU / last_meta, places=2)
+        self.assertTrue(all(pvt._valid(b) for b in bars))
+
+    def test_stooq_parse_and_errors(self):
+        src = Sources(fake_get_json(), fake_get_text())
+        bars = pvt.stooq_bars(src, "xau", date(2026, 11, 24))
+        self.assertEqual(len(bars), 100)
+        bad = Sources(fake_get_json(), lambda url, **_: "No data")
+        with self.assertRaises(ValueError):
+            pvt.stooq_bars(bad, "xau", date(2026, 11, 24))
+
+    def test_build_source_chain(self):
+        today = date(2026, 11, 24)
+        spot = {"xau_usd": XAU, "xag_usd": XAG, "usd_try": 50.62}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = f"{tmp}/ohlc.csv"
+            # 1) Yahoo çalışıyor
+            pv = pvt.build(Sources(fake_get_json(), fake_get_text()), path, today, spot, PRICES, True)
+            self.assertEqual(set(pv["sources"].values()), {"Yahoo Finance"})
+            self.assertTrue(os.path.exists(path))
+            # 2) Yahoo yok -> stooq
+            pv = pvt.build(Sources(fake_get_json(["yahoo"]), fake_get_text()), path, today, spot, PRICES, True)
+            self.assertEqual(set(pv["sources"].values()), {"stooq"})
+            # 3) ikisi de yok -> kayıtlı veri, rapor yine pivot içerir
+            pv = pvt.build(Sources(fake_get_json(["yahoo"]), fake_get_text(["stooq"])), path, today,
+                           spot, PRICES, True)
+            self.assertEqual(pv["sources"], {})
+            self.assertEqual(set(pv["from_cache"]), {"xau", "xag", "usd"})
+            self.assertIsNotNone(pv["table"]["xau_usd"]["periods"]["h"])
+            self.assertIn("kayıtlı veri", rpv.html_pivots(pv))
+
+    def test_render_partial(self):
+        bars = [b for b in pvt.load(SEED_OHLC) if b["sym"] != "xag"]
+        pv = {"table": pvt.compute(bars, date(2026, 11, 24), PRICES), "sources": {}, "from_cache": []}
+        html = rpv.html_pivots(pv)
+        self.assertIn("Ons Altın", html)
+        self.assertNotIn("Ons Gümüş", html)
+        self.assertIn("PİVOT", rpv.text_pivots(pv))
+        empty = {"table": pvt.compute([], date(2026, 11, 24), PRICES), "sources": {}, "from_cache": []}
+        self.assertIn("alınamadı", rpv.html_pivots(empty))
+        self.assertEqual(rpv.basis_label("a", pv["table"]["xau_usd"]["periods"]["a"]), "Ekim")
+        self.assertEqual(rpv.basis_label("h", pv["table"]["xau_usd"]["periods"]["h"]), "16–20.11")
 
 
 # ------------------------------------------------------------------- main

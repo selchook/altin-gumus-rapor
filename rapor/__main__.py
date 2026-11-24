@@ -15,7 +15,7 @@ import sys
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import chart, history, mailer, pdf, render, render_signals, signals
+from . import chart, history, mailer, pdf, pivots, render, render_pivots, render_signals, signals
 from .providers import Sources, fetch_backfill, fetch_snapshot
 
 log = logging.getLogger("rapor")
@@ -76,6 +76,7 @@ class Config:
         }
         self.history_path = e("HISTORY_PATH", "").strip() or "data/history.csv"
         self.signals_path = os.path.join(os.path.dirname(self.history_path) or ".", "signals.csv")
+        self.ohlc_path = os.path.join(os.path.dirname(self.history_path) or ".", "ohlc.csv")
 
     def missing(self) -> list[str]:
         miss = []
@@ -156,6 +157,19 @@ def build_report(cfg: Config, src: Sources, now: datetime, out_dir: str, save: b
         except Exception as e:  # kayıt hatası raporu etkilemesin
             log.warning("sinyal kaydı yazılamadı: %s", e)
 
+    # Pivot destek/direnç seviyeleri: hata olursa rapor pivotsuz gönderilir
+    pv, pv_html, pv_text = None, "", ""
+    try:
+        pv = pivots.build(src, cfg.ohlc_path, today, spot=v,
+                          prices={k: m[k]["value"] for k in
+                                  ("xau_usd", "gram_gold_try", "xag_usd", "gram_silver_try")},
+                          save_cache=save)
+        pv_html = render_pivots.html_pivots(pv)
+        pv_text = render_pivots.text_pivots(pv)
+    except Exception as e:
+        log.exception("pivotlar hesaplanamadı: %s", e)
+        pv, pv_html, pv_text = None, "", ""
+
     alert_lines = render.alerts(m, cfg.alert_pct)
     holdings = render.holdings_rows(m, {k: g for k, g in cfg.holdings.items() if g})
     png = chart.render_png(rows, today, cfg.chart_days)
@@ -166,15 +180,16 @@ def build_report(cfg: Config, src: Sources, now: datetime, out_dir: str, save: b
                              bool(an and an["changes"]))
     html = render.render_html(m=m, now=now, snap=snap, notes=notes, alert_lines=alert_lines,
                               holdings=holdings, chart_cid=cid,
-                              signals_top=sig_top, signals_bottom=sig_bottom)
+                              signals_top=sig_top + pv_html, signals_bottom=sig_bottom)
     text = render.render_text(m=m, now=now, snap=snap, notes=notes,
-                              alert_lines=alert_lines, holdings=holdings, signals_text=sig_text)
+                              alert_lines=alert_lines, holdings=holdings,
+                              signals_text="\n\n".join(x for x in (sig_text, pv_text) if x))
 
     # PDF: oluşturulamazsa rapor PDF'siz gönderilir
     pdf_bytes = None
     try:
         pdf_bytes = pdf.render_pdf(m=m, now=now, snap=snap, notes=notes, alert_lines=alert_lines,
-                                   holdings=holdings, analysis=an, chart_png=png)
+                                   holdings=holdings, analysis=an, chart_png=png, pivots=pv)
     except Exception as e:
         log.exception("PDF oluşturulamadı: %s", e)
 
