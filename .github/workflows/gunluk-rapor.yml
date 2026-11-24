@@ -1,0 +1,93 @@
+name: Günlük Altın & Gümüş Raporu
+
+on:
+  schedule:
+    # GitHub saatleri UTC'dir. 06:17 UTC = 09:17 Türkiye saati (TSİ, UTC+3).
+    # GitHub zamanlanmış işleri yoğunlukta 5-30 dk gecikmeli başlatabilir.
+    # Saati değiştirmek için: https://crontab.guru  (TSİ saatinden 3 çıkarın)
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      mod:
+        description: "Çalışma modu"
+        type: choice
+        default: rapor
+        options:
+          - rapor        # raporu oluştur ve gönder
+          - test-email   # sadece e-posta ayarlarını sına
+          - deneme       # göndermeden oluştur (çıktı 'Artifacts' altında)
+
+permissions:
+  contents: write   # data/history.csv dosyasını depoya kaydetmek için
+
+concurrency:
+  group: gunluk-rapor
+  cancel-in-progress: false
+
+jobs:
+  rapor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Bağımlılıkları kur
+        run: pip install -r requirements.txt
+
+      - name: Testler
+        # Test hatası olsa bile rapor yine gönderilsin (uyarı olarak görünür)
+        continue-on-error: true
+        run: python -m unittest discover -s tests
+
+      - name: Raporu oluştur ve gönder
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          HOLD_GOLD_GRAMS: ${{ secrets.HOLD_GOLD_GRAMS }}
+          HOLD_SILVER_GRAMS: ${{ secrets.HOLD_SILVER_GRAMS }}
+          ALERT_PCT: ${{ vars.ALERT_PCT }}
+          CHART_DAYS: ${{ vars.CHART_DAYS }}
+          SKIP_WEEKENDS: ${{ vars.SKIP_WEEKENDS }}
+          ATTACH_PDF: ${{ vars.ATTACH_PDF }}
+          MOD: ${{ github.event.inputs.mod || 'rapor' }}
+        run: |
+          case "$MOD" in
+            test-email) python -m rapor --test-email ;;
+            deneme)     python -m rapor --dry-run --no-save ;;
+            *)          python -m rapor ;;
+          esac
+
+      # Geçmiş fiyatları depoya kaydet. Bu günlük commit, GitHub'ın 60 gün
+      # hareketsiz depolarda zamanlanmış işleri kapatmasını da engeller.
+      - name: Fiyat geçmişini kaydet
+        if: always()
+        run: |
+          [ -f data/history.csv ] || exit 0
+          git config user.name  "rapor-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/history.csv data/signals.csv 2>/dev/null || git add data/history.csv
+          git diff --cached --quiet && exit 0
+          git commit -m "Fiyat geçmişi: $(TZ=Europe/Istanbul date +%Y-%m-%d)"
+          for i in 1 2 3; do
+            git pull --rebase --quiet origin "$GITHUB_REF_NAME" && git push origin "HEAD:$GITHUB_REF_NAME" && exit 0
+            sleep $((i * 5))
+          done
+          echo "::warning::Fiyat geçmişi depoya gönderilemedi"
+
+      - name: Rapor çıktısını sakla
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: rapor-${{ github.run_number }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
