@@ -76,10 +76,25 @@ Klasik (floor) pivot formülü kullanılır. Y = önceki dönemin en yükseği, 
 - **Günlük** pivot bir önceki işlem gününden, **haftalık** bir önceki haftadan (Pzt–Cum),
   **aylık** bir önceki takvim ayından hesaplanır. Sütun başlığında hangi dönemin
   kullanıldığı yazar (ör. "23.11", "16–20.11", "Ekim").
-- Yüksek/düşük fiyatlar sırasıyla Yahoo Finance ve stooq.com'dan alınır ve
-  `data/ohlc.csv` dosyasına kaydedilir. İkisi de yanıt vermezse kayıtlı veriler kullanılır.
+- Yüksek/düşük fiyatlar sırasıyla **Twelve Data** (API anahtarı gerekir), Yahoo Finance ve
+  stooq.com'dan alınır ve `data/ohlc.csv` dosyasına kaydedilir. Hiçbiri yanıt vermezse
+  kayıtlı veriler kullanılır. *Not: Yahoo ve stooq GitHub sunucularına veri vermediğinden
+  (Kasım 2026 testi) pivotların her gün güncel kalması için Twelve Data anahtarı gereklidir.*
   Bir dönemin verisi eksik ya da eskiyse o sütun yanlış seviye göstermek yerine "—" olur.
 - Gram TL seviyeleri ons fiyatı × o günün USD/TL kapanışı ÷ 31,1035 ile türetilir.
+
+### Pivot verisi için API anahtarı (ücretsiz, ~5 dakika)
+
+1. https://twelvedata.com/register adresinden ücretsiz hesap açın ve e-postanızı doğrulayın.
+   Ücretsiz "Basic" plan yeterlidir (günde 800 istek; rapor günde 3 istek kullanır).
+2. Giriş yaptıktan sonra **Dashboard → API Keys** bölümündeki anahtarı kopyalayın.
+3. GitHub deponuzda **Settings → Secrets and variables → Actions → New repository secret**:
+   ad `TWELVEDATA_API_KEY`, değer kopyaladığınız anahtar.
+4. Actions → **Run workflow → mod: `deneme`** ile deneyin. Çıktıdaki raporun pivot
+   tablosunun altında "Veri: Twelve Data" yazmalıdır.
+
+Anahtar eklenmezse rapor yine gönderilir; pivot tabloları kayıtlı veriyle hesaplanır ve
+veri eskidiğinde ilgili sütunlar "—" olur (yanlış seviye gösterilmez).
 
 ### ⚠️ Sinyallere ne kadar güvenmeli? (Lütfen okuyun)
 
@@ -156,6 +171,7 @@ Depoda **Settings → Secrets and variables → Actions → New repository secre
 | `SMTP_USER` | Gönderen Gmail adresiniz (ör. `adiniz@gmail.com`) | ✅ |
 | `SMTP_PASSWORD` | Adım 1'deki 16 haneli uygulama şifresi (boşluklu yazılabilir) | ✅ |
 | `MAIL_TO` | Raporun gideceği adres(ler). Birden fazlaysa virgülle: `a@gmail.com, b@gmail.com` | ✅ |
+| `TWELVEDATA_API_KEY` | Pivot seviyeleri için ücretsiz Twelve Data API anahtarı (aşağıdaki "Pivot verisi için API anahtarı" bölümü) | pivotlar için gerekli |
 | `HOLD_GOLD_GRAMS` | Elinizdeki altın, **has gram** cinsinden (ör. `25` veya `12,5`) | isteğe bağlı |
 | `HOLD_SILVER_GRAMS` | Elinizdeki gümüş, gram cinsinden | isteğe bağlı |
 | `MAIL_FROM` | Gönderen adres farklı olacaksa | isteğe bağlı |

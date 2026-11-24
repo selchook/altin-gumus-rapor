@@ -54,6 +54,7 @@ jobs:
           MAIL_FROM: ${{ secrets.MAIL_FROM }}
           HOLD_GOLD_GRAMS: ${{ secrets.HOLD_GOLD_GRAMS }}
           HOLD_SILVER_GRAMS: ${{ secrets.HOLD_SILVER_GRAMS }}
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
           ALERT_PCT: ${{ vars.ALERT_PCT }}
           CHART_DAYS: ${{ vars.CHART_DAYS }}
           SKIP_WEEKENDS: ${{ vars.SKIP_WEEKENDS }}

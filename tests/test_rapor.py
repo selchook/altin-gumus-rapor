@@ -40,6 +40,9 @@ ROUTES = {
     "SI%3DF": "yahoo_si.json",
     "USDTRY%3DX": "yahoo_usdtry.json",
     "EURTRY%3DX": "yahoo_eurtry.json",
+    "XAU%2FUSD": "td_xau.json",
+    "XAG%2FUSD": "td_xag.json",
+    "USD%2FTRY": "td_usd.json",
 }
 
 
@@ -716,6 +719,65 @@ class TestPivots(unittest.TestCase):
             self.assertEqual(set(pv["from_cache"]), {"xau", "xag", "usd"})
             self.assertIsNotNone(pv["table"]["xau_usd"]["periods"]["h"])
             self.assertIn("kayıtlı veri", rpv.html_pivots(pv))
+
+    def test_twelvedata_parse(self):
+        src = Sources(fake_get_json())
+        bars = pvt.twelvedata_bars(src, "xau", "GIZLI-ANAHTAR")
+        self.assertEqual(bars, sorted(bars, key=lambda b: b["date"]))
+        self.assertEqual(bars[-1]["date"], "2026-11-24")
+        self.assertTrue(all(b["source"] == "twelvedata" for b in bars))
+        # Pazar çubuğu ve bugünün yarım çubuğu hesaba girmez
+        t = pvt.compute(pvt.merge([], bars, date(2026, 11, 24)), date(2026, 11, 24), PRICES,
+                        fresh={"xau"})
+        self.assertEqual(t["xau_usd"]["periods"]["g"]["basis"]["to"], "2026-11-23")
+
+    def test_twelvedata_errors_hide_key(self):
+        key = "GIZLI-ANAHTAR-123"
+        err = Sources(lambda url, **_: {"code": 401, "message": f"bad key {key}", "status": "error"})
+        with self.assertRaises(ValueError) as cm:
+            pvt.twelvedata_bars(err, "xau", key)
+        self.assertNotIn(key, str(cm.exception))
+
+        def boom(url, **_):
+            raise FetchError(f"{url}: HTTP Error 401")
+        with self.assertRaises(ValueError) as cm:
+            pvt.twelvedata_bars(Sources(boom), "xau", key)
+        self.assertNotIn(key, str(cm.exception))
+        self.assertIn("***", str(cm.exception))
+
+    def test_twelvedata_first_when_key_present(self):
+        today = date(2026, 11, 24)
+        spot = {"xau_usd": XAU, "xag_usd": XAG, "usd_try": 50.62}
+        with tempfile.TemporaryDirectory() as tmp:
+            get = fake_get_json()
+            pv = pvt.build(Sources(get, fake_get_text()), f"{tmp}/o.csv", today, spot, PRICES,
+                           True, api_key="K")
+            self.assertEqual(set(pv["sources"].values()), {"Twelve Data"})
+            self.assertFalse([u for u in get.calls if "yahoo" in u])
+            self.assertIsNotNone(pv["table"]["gram_gold_try"]["periods"]["g"])
+            # anahtar yoksa Twelve Data hiç çağrılmaz
+            get2 = fake_get_json()
+            pv2 = pvt.build(Sources(get2, fake_get_text()), f"{tmp}/o.csv", today, spot, PRICES, True)
+            self.assertFalse([u for u in get2.calls if "twelvedata" in u])
+            self.assertFalse(pv2["has_key"])
+            # anahtar geçersizse Yahoo'ya düşer
+            def bad_td(url, **kw):
+                if "twelvedata" in url:
+                    return {"status": "error", "message": "invalid key"}
+                return fake_get_json()(url, **kw)
+            pv3 = pvt.build(Sources(bad_td, fake_get_text()), f"{tmp}/o.csv", today, spot, PRICES,
+                            True, api_key="K")
+            self.assertEqual(set(pv3["sources"].values()), {"Yahoo Finance"})
+
+    def test_missing_key_hint_when_cache_used(self):
+        today = date(2026, 11, 24)
+        spot = {"xau_usd": XAU, "xag_usd": XAG, "usd_try": 50.62}
+        with tempfile.TemporaryDirectory() as tmp:
+            import shutil
+            shutil.copy(SEED_OHLC, f"{tmp}/o.csv")
+            pv = pvt.build(Sources(fake_get_json(["yahoo"]), fake_get_text(["stooq"])),
+                           f"{tmp}/o.csv", today, spot, PRICES, True)
+            self.assertIn("TWELVEDATA_API_KEY", rpv.html_pivots(pv))
 
     def test_render_partial(self):
         bars = [b for b in pvt.load(SEED_OHLC) if b["sym"] != "xag"]

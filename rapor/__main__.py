@@ -70,6 +70,7 @@ class Config:
         self.chart_days = int(env_float("CHART_DAYS", 90))
         self.skip_weekends = env_bool("SKIP_WEEKENDS", False)
         self.attach_pdf = env_bool("ATTACH_PDF", True)
+        self.twelvedata_key = e("TWELVEDATA_API_KEY", "").strip()
         self.holdings = {
             "gram_gold_try": env_float("HOLD_GOLD_GRAMS"),
             "gram_silver_try": env_float("HOLD_SILVER_GRAMS"),
@@ -163,7 +164,7 @@ def build_report(cfg: Config, src: Sources, now: datetime, out_dir: str, save: b
         pv = pivots.build(src, cfg.ohlc_path, today, spot=v,
                           prices={k: m[k]["value"] for k in
                                   ("xau_usd", "gram_gold_try", "xag_usd", "gram_silver_try")},
-                          save_cache=save)
+                          save_cache=save, api_key=cfg.twelvedata_key)
         pv_html = render_pivots.html_pivots(pv)
         pv_text = render_pivots.text_pivots(pv)
     except Exception as e:

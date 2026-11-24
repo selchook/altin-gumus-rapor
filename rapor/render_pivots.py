@@ -47,6 +47,8 @@ def source_note(pv: dict) -> str:
         parts.append("Veri: " + ", ".join(names))
     if pv.get("from_cache"):
         parts.append("bazı semboller için kayıtlı veri kullanıldı")
+        if not pv.get("has_key", True):
+            parts.append("güncel veri için TWELVEDATA_API_KEY ayarını ekleyin (README)")
     return "; ".join(parts)
 
 

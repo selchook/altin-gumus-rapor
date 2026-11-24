@@ -8,8 +8,9 @@
 Günlük pivot bir önceki tamamlanmış işlem gününden, haftalık bir önceki haftadan,
 aylık bir önceki takvim ayından hesaplanır.
 
-Veri: günlük açılış/yüksek/düşük/kapanış (OHLC) çubukları. Sırayla Yahoo Finance
-(vadeli fiyatlar spot fiyata göre baz düzeltmesiyle) ve stooq.com (spot) denenir;
+Veri: günlük açılış/yüksek/düşük/kapanış (OHLC) çubukları. Sırayla Twelve Data
+(TWELVEDATA_API_KEY tanımlıysa, spot), Yahoo Finance (vadeli fiyatlar spot fiyata göre
+baz düzeltmesiyle) ve stooq.com (spot) denenir;
 başarılı her indirme data/ohlc.csv dosyasına eklenir. İkisi de yanıt vermezse
 kayıtlı veriler kullanılır. Gram TL çubukları ons çubuğu × o günün USD/TL
 kapanışı ÷ 31,1035 ile türetilir.
@@ -27,10 +28,10 @@ from .providers import bar_date
 
 log = logging.getLogger(__name__)
 
-SYMS = {  # sembol: (Yahoo, stooq)
-    "xau": ("GC=F", "xauusd"),
-    "xag": ("SI=F", "xagusd"),
-    "usd": ("USDTRY=X", "usdtry"),
+SYMS = {  # sembol: (Yahoo, stooq, Twelve Data)
+    "xau": ("GC=F", "xauusd", "XAU/USD"),
+    "xag": ("SI=F", "xagusd", "XAG/USD"),
+    "usd": ("USDTRY=X", "usdtry", "USD/TRY"),
 }
 INSTRUMENTS = [  # anahtar, ad, birim, metal sembolü, TL'ye çevrilsin mi
     ("xau_usd", "Ons Altın", "$", "xau", False),
@@ -98,13 +99,44 @@ def stooq_bars(src, sym: str, today: date) -> list[dict]:
     return bars
 
 
-def fetch_bars(src, spot: dict, today: date) -> tuple[list[dict], dict]:
-    """Her sembol için sırayla Yahoo ve stooq'u dener. (çubuklar, kullanılan kaynaklar)."""
+def twelvedata_bars(src, sym: str, api_key: str) -> list[dict]:
+    """Twelve Data günlük OHLC (spot). Ücretsiz anahtar gerekir: twelvedata.com."""
+    from urllib.parse import urlencode
+    url = "https://api.twelvedata.com/time_series?" + urlencode(
+        {"symbol": SYMS[sym][2], "interval": "1day", "outputsize": 120, "apikey": api_key})
+    try:
+        d = src.get_json(url)
+    except Exception as e:
+        # Hata mesajında API anahtarı görünmesin
+        raise ValueError(f"twelvedata {sym}: {str(e).replace(api_key, '***')}") from None
+    if not isinstance(d, dict) or d.get("status") != "ok":
+        msg = str(d.get("message", "") if isinstance(d, dict) else d)[:160]
+        raise ValueError(f"twelvedata {sym}: {msg.replace(api_key, '***')}")
+    bars = []
+    for v in d.get("values", []):
+        try:
+            b = {"date": date.fromisoformat(str(v["datetime"])[:10]).isoformat(), "sym": sym,
+                 "source": "twelvedata",
+                 **{k: float(v[k]) for k in ("open", "high", "low", "close")}}
+        except (KeyError, ValueError, TypeError):
+            continue
+        if _valid(b):
+            bars.append(b)
+    if not bars:
+        raise ValueError(f"twelvedata {sym}: veri yok")
+    return sorted(bars, key=lambda b: b["date"])
+
+
+def fetch_bars(src, spot: dict, today: date, api_key: str = "") -> tuple[list[dict], dict]:
+    """Her sembol için sırayla Twelve Data (anahtar varsa), Yahoo ve stooq'u dener."""
     out, used = [], {}
     for sym in SYMS:
         sp = spot.get({"xau": "xau_usd", "xag": "xag_usd", "usd": "usd_try"}[sym])
-        for name, fn in (("Yahoo Finance", lambda: yahoo_bars(src, sym, sp)),
-                         ("stooq", lambda: stooq_bars(src, sym, today))):
+        chain = [("Yahoo Finance", lambda: yahoo_bars(src, sym, sp)),
+                 ("stooq", lambda: stooq_bars(src, sym, today))]
+        if api_key:
+            chain.insert(0, ("Twelve Data", lambda: twelvedata_bars(src, sym, api_key)))
+        for name, fn in chain:
             try:
                 out += fn()
                 used[sym] = name
@@ -259,10 +291,14 @@ def position(price, lv) -> dict | None:
     return {"resistance": res, "support": sup, "text": text}
 
 
-def build(src, cfg_path: str, today: date, spot: dict, prices: dict, save_cache: bool):
+def build(src, cfg_path: str, today: date, spot: dict, prices: dict, save_cache: bool,
+          api_key: str = ""):
     """Veriyi indirir/kayıttan okur, pivotları hesaplar. Ağ hatası raporu durdurmaz."""
     cached = load(cfg_path)
-    new, used = fetch_bars(src, spot, today)
+    if not api_key:
+        log.warning("TWELVEDATA_API_KEY tanımlı değil; pivotlar için Yahoo/stooq/kayıtlı veri "
+                    "deneniyor (README > Pivot verisi için API anahtarı).")
+    new, used = fetch_bars(src, spot, today, api_key)
     bars = merge(cached, new, today)
     if save_cache and new:
         try:
@@ -270,4 +306,4 @@ def build(src, cfg_path: str, today: date, spot: dict, prices: dict, save_cache:
         except Exception as e:
             log.warning("ohlc kaydı yazılamadı: %s", e)
     return {"table": compute(bars, today, prices, fresh=set(used)), "sources": used,
-            "from_cache": [s for s in SYMS if s not in used]}
+            "from_cache": [s for s in SYMS if s not in used], "has_key": bool(api_key)}
