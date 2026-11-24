@@ -673,6 +673,43 @@ class TestPivots(unittest.TestCase):
         t2 = pvt.compute(bars, date(2026, 11, 21), PRICES)     # Cumartesi
         self.assertIsNone(t2["xau_usd"]["periods"]["g"])       # Cuma (20.11) eksik
 
+    def test_zero_range_bars_rejected(self):
+        bad = {"date": "2026-11-20", "sym": "xag", "open": 40, "high": 40, "low": 40, "close": 40}
+        self.assertFalse(pvt._valid(bad))
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(f"{tmp}/o.csv", "w") as f:
+                f.write("date,sym,open,high,low,close,source\n2026-11-20,xag,40,40,40,40,yahoo\n"
+                        "2026-11-19,xag,40,41,39,40.5,yahoo\n")
+            self.assertEqual([b["date"] for b in pvt.load(f"{tmp}/o.csv")], ["2026-11-19"])
+
+    def test_slv_scaling(self):
+        seed = pvt.load(SEED_OHLC)
+        real = {b["date"]: b["close"] for b in seed if b["sym"] == "xag"}
+        dates = sorted(real)[-30:]
+        slv = {"status": "ok", "values": [
+            {"datetime": d, "open": f"{real[d] / 1.1:.4f}", "high": f"{real[d] / 1.1 * 1.01:.4f}",
+             "low": f"{real[d] / 1.1 * 0.99:.4f}", "close": f"{real[d] / 1.1:.4f}"} for d in dates]}
+
+        def get(url, **_):
+            if "symbol=SLV" in url:
+                return slv
+            if "twelvedata" in url and "XAG" in url:
+                raise FetchError("HTTP Error 404")
+            return fake_get_json()(url)
+        src = Sources(get, fake_get_text())
+        bars = pvt.slv_bars(src, "K", XAG, seed, date(2026, 11, 24))
+        self.assertAlmostEqual(bars[-1]["close"], real[dates[-1]], delta=0.01)   # ölçek ≈ 1,1
+        # kayıtta referans yoksa: spot / son tamamlanmış SLV kapanışı
+        bars2 = pvt.slv_bars(src, "K", XAG, [], date(2026, 11, 24))
+        self.assertAlmostEqual(bars2[-1]["close"], XAG, delta=0.01)
+        # zincirde: XAG/USD yok -> SLV kullanılır; gerçek veri SLV ile ezilmez
+        _, used = pvt.fetch_bars(src, {"xau_usd": XAU, "xag_usd": XAG, "usd_try": 50.6},
+                                 date(2026, 11, 24), "K", seed)
+        self.assertEqual(used["xag"], pvt.SLV_NAME)
+        merged = pvt.merge(seed, bars, date(2026, 11, 24))
+        kept = [b for b in merged if b["sym"] == "xag" and b["date"] == dates[-1]][0]
+        self.assertNotEqual(kept["source"], pvt.SLV_SOURCE)
+
     def test_merge_and_roundtrip(self):
         old = [{"date": "2026-11-20", "sym": "xau", "open": 1, "high": 2, "low": 0.5, "close": 1.5, "source": "a"}]
         new = [{"date": "2026-11-20", "sym": "xau", "open": 1, "high": 3, "low": 0.5, "close": 2, "source": "b"},

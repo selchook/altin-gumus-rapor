@@ -52,7 +52,8 @@ def _valid(b) -> bool:
         o, h, l, c = (float(b[k]) for k in ("open", "high", "low", "close"))
     except (TypeError, ValueError, KeyError):
         return False
-    return 0 < l <= min(o, c) + 1e-9 and h >= max(o, c) - 1e-9 and h >= l
+    # h > l: Yahoo verisinde zaman zaman görülen "yüksek = düşük" bozuk çubuklar elenir
+    return 0 < l <= min(o, c) + 1e-9 and h >= max(o, c) - 1e-9 and h > l
 
 
 def yahoo_bars(src, sym: str, spot: float | None) -> list[dict]:
@@ -99,11 +100,13 @@ def stooq_bars(src, sym: str, today: date) -> list[dict]:
     return bars
 
 
-def twelvedata_bars(src, sym: str, api_key: str) -> list[dict]:
+def twelvedata_bars(src, sym: str, api_key: str, symbol: str | None = None,
+                    source: str = "twelvedata") -> list[dict]:
     """Twelve Data günlük OHLC (spot). Ücretsiz anahtar gerekir: twelvedata.com."""
     from urllib.parse import urlencode
     url = "https://api.twelvedata.com/time_series?" + urlencode(
-        {"symbol": SYMS[sym][2], "interval": "1day", "outputsize": 120, "apikey": api_key})
+        {"symbol": symbol or SYMS[sym][2], "interval": "1day", "outputsize": 120,
+         "apikey": api_key})
     try:
         d = src.get_json(url)
     except Exception as e:
@@ -116,7 +119,7 @@ def twelvedata_bars(src, sym: str, api_key: str) -> list[dict]:
     for v in d.get("values", []):
         try:
             b = {"date": date.fromisoformat(str(v["datetime"])[:10]).isoformat(), "sym": sym,
-                 "source": "twelvedata",
+                 "source": source,
                  **{k: float(v[k]) for k in ("open", "high", "low", "close")}}
         except (KeyError, ValueError, TypeError):
             continue
@@ -127,7 +130,41 @@ def twelvedata_bars(src, sym: str, api_key: str) -> list[dict]:
     return sorted(bars, key=lambda b: b["date"])
 
 
-def fetch_bars(src, spot: dict, today: date, api_key: str = "") -> tuple[list[dict], dict]:
+SLV_SOURCE = "twelvedata-slv"
+SLV_NAME = "Twelve Data (gümüş: SLV fonu, yaklaşık)"
+
+
+def slv_bars(src, api_key: str, spot: float | None, cached: list[dict], today: date) -> list[dict]:
+    """Gümüş için SLV (iShares Silver Trust) çubuklarını gümüş ons fiyatına ölçekler.
+
+    Twelve Data'nın ücretsiz planı XAG/USD vermez; SLV fonu ücretsizdir ve fiyatı gümüşü
+    birebir izler (pay başına ≈0,9 ons). Ölçek, kayıttaki gerçek gümüş kapanışlarının
+    aynı günlerdeki SLV kapanışlarına oranının medyanıdır (yavaş değişir). Kayıtta
+    referans yoksa anlık spot ÷ son tamamlanmış SLV kapanışı kullanılır.
+    SLV yalnızca New York seansında işlem gördüğünden yüksek/düşük aralığı 24 saatlik
+    gümüş piyasasından biraz dar olabilir: seviyeler yaklaşıktır.
+    """
+    raw = twelvedata_bars(src, "xag", api_key, symbol="SLV", source=SLV_SOURCE)
+    slv_close = {b["date"]: b["close"] for b in raw}
+    ref = [b["close"] / slv_close[b["date"]] for b in
+           sorted(cached, key=lambda b: b["date"])
+           if b["sym"] == "xag" and b.get("source") != SLV_SOURCE and b["date"] in slv_close]
+    if len(ref) >= 3:
+        ref = sorted(ref[-10:])
+        factor = ref[len(ref) // 2]
+    else:
+        done = [b for b in raw if b["date"] < today.isoformat()]
+        if not spot or not done:
+            raise ValueError("SLV ölçeği hesaplanamadı")
+        factor = spot / done[-1]["close"]
+    if not (0.5 < factor < 2.0):
+        raise ValueError(f"SLV ölçeği mantıksız: {factor:.3f}")
+    return [{**b, **{k: round(b[k] * factor, 4) for k in ("open", "high", "low", "close")}}
+            for b in raw]
+
+
+def fetch_bars(src, spot: dict, today: date, api_key: str = "",
+               cached: list[dict] | None = None) -> tuple[list[dict], dict]:
     """Her sembol için sırayla Twelve Data (anahtar varsa), Yahoo ve stooq'u dener."""
     out, used = [], {}
     for sym in SYMS:
@@ -135,7 +172,10 @@ def fetch_bars(src, spot: dict, today: date, api_key: str = "") -> tuple[list[di
         chain = [("Yahoo Finance", lambda: yahoo_bars(src, sym, sp)),
                  ("stooq", lambda: stooq_bars(src, sym, today))]
         if api_key:
-            chain.insert(0, ("Twelve Data", lambda: twelvedata_bars(src, sym, api_key)))
+            tds = [("Twelve Data", lambda: twelvedata_bars(src, sym, api_key))]
+            if sym == "xag":  # ücretli planda XAG/USD, ücretsiz planda SLV ile yaklaşık
+                tds.append((SLV_NAME, lambda: slv_bars(src, api_key, sp, cached or [], today)))
+            chain = tds + chain
         for name, fn in chain:
             try:
                 out += fn()
@@ -155,10 +195,12 @@ def load(path: str) -> list[dict]:
     with open(path, newline="", encoding="utf-8") as f:
         for r in csv.DictReader(f):
             try:
-                out.append({"date": r["date"], "sym": r["sym"], "source": r.get("source", ""),
-                            **{k: float(r[k]) for k in ("open", "high", "low", "close")}})
+                b = {"date": r["date"], "sym": r["sym"], "source": r.get("source", ""),
+                     **{k: float(r[k]) for k in ("open", "high", "low", "close")}}
             except (KeyError, ValueError):
                 continue
+            if _valid(b):
+                out.append(b)
     return out
 
 
@@ -167,8 +209,13 @@ def merge(old: list[dict], new: list[dict], today: date) -> list[dict]:
     t = today.isoformat()
     idx = {(b["date"], b["sym"]): b for b in old}
     for b in new:
-        if b["date"] < t:
-            idx[(b["date"], b["sym"])] = b
+        if b["date"] >= t:
+            continue
+        old_b = idx.get((b["date"], b["sym"]))
+        # Gerçek gümüş verisi, SLV'den türetilmiş yaklaşık veriyle ezilmez
+        if old_b and b.get("source") == SLV_SOURCE and old_b.get("source") != SLV_SOURCE:
+            continue
+        idx[(b["date"], b["sym"])] = b
     cutoff = (today - timedelta(days=KEEP_DAYS)).isoformat()
     return sorted((b for b in idx.values() if b["date"] >= cutoff),
                   key=lambda b: (b["date"], b["sym"]))
@@ -298,7 +345,7 @@ def build(src, cfg_path: str, today: date, spot: dict, prices: dict, save_cache:
     if not api_key:
         log.warning("TWELVEDATA_API_KEY tanımlı değil; pivotlar için Yahoo/stooq/kayıtlı veri "
                     "deneniyor (README > Pivot verisi için API anahtarı).")
-    new, used = fetch_bars(src, spot, today, api_key)
+    new, used = fetch_bars(src, spot, today, api_key, cached)
     bars = merge(cached, new, today)
     if save_cache and new:
         try:

@@ -82,6 +82,11 @@ Klasik (floor) pivot formülü kullanılır. Y = önceki dönemin en yükseği, 
   (Kasım 2026 testi) pivotların her gün güncel kalması için Twelve Data anahtarı gereklidir.*
   Bir dönemin verisi eksik ya da eskiyse o sütun yanlış seviye göstermek yerine "—" olur.
 - Gram TL seviyeleri ons fiyatı × o günün USD/TL kapanışı ÷ 31,1035 ile türetilir.
+- **Gümüş hakkında:** Twelve Data'nın ücretsiz planı gümüş (XAG/USD) vermez. Bu durumda
+  gümüşü birebir izleyen **SLV fonunun** verisi gümüş ons fiyatına ölçeklenerek kullanılır
+  ve raporda "SLV fonu, yaklaşık" diye belirtilir. SLV yalnızca New York seansında işlem
+  gördüğü için seviyeler yaklaşıktır (Kasım 2026 kontrolü: pivot farkı medyan %0,4).
+  Twelve Data'da ücretli plana geçerseniz gerçek XAG/USD verisi otomatik kullanılır.
 
 ### Pivot verisi için API anahtarı (ücretsiz, ~5 dakika)
 
