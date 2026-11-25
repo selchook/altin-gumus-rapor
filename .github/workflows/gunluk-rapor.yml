@@ -2,10 +2,10 @@ name: Günlük Altın & Gümüş Raporu
 
 on:
   schedule:
-    # GitHub saatleri UTC'dir. 06:17 UTC = 09:17 Türkiye saati (TSİ, UTC+3).
+    # GitHub saatleri UTC'dir. 06:00 UTC = 09:00 Türkiye saati (TSİ, UTC+3, yaz/kış sabit).
     # GitHub zamanlanmış işleri yoğunlukta 5-30 dk gecikmeli başlatabilir.
     # Saati değiştirmek için: https://crontab.guru  (TSİ saatinden 3 çıkarın)
-    - cron: "17 6 * * *"
+    - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
       mod:

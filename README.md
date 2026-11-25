@@ -1,6 +1,6 @@
 # Altın & Gümüş Günlük Sinyal ve Strateji Raporu
 
-Her sabah **09:17 (Türkiye saati)** e-posta kutunuza altın ve gümüş için **al-sat sinyalleri
+Her sabah **09:00 (Türkiye saati)** e-posta kutunuza altın ve gümüş için **al-sat sinyalleri
 (güçlü / orta / zayıf)**, **günlük-haftalık-aylık strateji önerileri** ve güncel fiyatları gönderir.
 Ücretsizdir ve bilgisayarınızın açık olması gerekmez: GitHub Actions üzerinde çalışır.
 
@@ -205,10 +205,10 @@ Bu kadar. Sistem artık her sabah kendiliğinden çalışır.
 ## Sık sorulanlar ve sorun giderme
 
 **Gönderim saatini nasıl değiştiririm?**
-`.github/workflows/gunluk-rapor.yml` içindeki `cron: "17 6 * * *"` satırını düzenleyin. Saat UTC'dir; Türkiye saatinden 3 çıkarın. Örnekler:
+`.github/workflows/gunluk-rapor.yml` içindeki `cron: "0 6 * * *"` satırını düzenleyin. Saat UTC'dir; Türkiye saatinden 3 çıkarın. Örnekler:
 - 08:05 TSİ → `"5 5 * * *"`
 - 18:30 TSİ → `"30 15 * * *"`
-- Günde iki kez (09:17 ve 18:17) → iki ayrı satır: `- cron: "17 6 * * *"` ve `- cron: "17 15 * * *"`
+- Günde iki kez (09:00 ve 18:00) → iki ayrı satır: `- cron: "0 6 * * *"` ve `- cron: "0 15 * * *"`
 
 GitHub, zamanlanmış işleri yoğunluğa göre 5-30 dakika geç başlatabilir. Bu normaldir.
 
@@ -261,7 +261,7 @@ python -m unittest discover -s tests -v
 ## Dosya yapısı
 
 ```
-.github/workflows/gunluk-rapor.yml   Zamanlama (her gün 09:17 TSİ)
+.github/workflows/gunluk-rapor.yml   Zamanlama (her gün 09:00 TSİ)
 rapor/providers.py                   Veri kaynakları ve yedekleme zinciri
 rapor/history.py                     Fiyat geçmişi ve değişim hesapları
 rapor/signals.py                     Teknik göstergeler, al-sat sinyalleri, strateji, geriye dönük test
