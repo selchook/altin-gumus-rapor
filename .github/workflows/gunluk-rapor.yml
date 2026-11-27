@@ -5,7 +5,7 @@ on:
     # GitHub saatleri UTC'dir. 06:00 UTC = 09:00 Türkiye saati (TSİ, UTC+3, yaz/kış sabit).
     # GitHub zamanlanmış işleri yoğunlukta 5-30 dk gecikmeli başlatabilir.
     # Saati değiştirmek için: https://crontab.guru  (TSİ saatinden 3 çıkarın)
-    - cron: "18 9 * * 1-5"
+    - cron: "18 6 * * 1-5"
   workflow_dispatch:
     inputs:
       mod:
